@@ -2,7 +2,7 @@
 # ups-monitor.sh (c)2026 Colas Nahaboo. MIT license.
 # Source: https://github.com/ColasNahaboo/ups-monitor.sh
 # shellcheck disable=SC2155
-export VERSION=1.3.2
+export VERSION=1.3.3
 
 # Monitor UPS. On a power cut event:
 # at 90% battery, shutdown first servers: e.g: store and backup
@@ -44,6 +44,11 @@ MAILTO="root"                   # where to mail alerts
 LOG="/var/log/ups-monitor"      # where to log
 RETRIES=100                     # retries on "Data stale"
 KEEP_LOGS=365                   # remove logs older than KEEP_LOGS days
+# Safety against partial/corrupt reads: a flaky USB link can deliver e.g.
+# ups.status=OB with no battery.charge, and bash arithmetic then evaluates the
+# empty $BATT as 0%, tripping every threshold at once. See readups() below.
+OB_CONFIRM=3                    # consecutive valid OB reads required before any action
+BAD_ALERT=12                    # alert every N consecutive invalid/incomplete reads
 
 # Utilities
 # Note that these too can be redefined in the config file
@@ -58,6 +63,8 @@ resetvars(){
     BATT_DONE=false
     STALE_DONE=false
     OVER_DONE=false
+    OB_COUNT=0                  # consecutive valid "On Battery" reads
+    BAD_COUNT=0                 # consecutive invalid/incomplete reads
 }
 
 # non-blocking remote shutdown of servers in arguments.
@@ -98,6 +105,21 @@ info(){
 log(){
     local isodate=$(date '+%Y-%m-%d %H:%M:%S')
     echo "$isodate $*" >>"$LOG/$(date +%Y-%m).log"
+}
+
+# Read ups.status + battery.charge and VALIDATE them. Returns non-zero if the
+# read is incomplete or nonsensical, in which case the caller must take no
+# action at all. Without this, a partial read from a flaky USB link (status
+# present, battery missing) makes (( BATT < LOW_BATT_* )) true for every
+# threshold and shuts the whole farm down on a healthy mains supply.
+readups(){
+    STATUS=$(upsc "$UPS_NAME" ups.status 2>/dev/null || echo 'Data stale')
+    BATT=$(upsc "$UPS_NAME" battery.charge 2>/dev/null)
+    # status: only space separated upper-case flags, never empty
+    [[ "$STATUS" =~ ^[A-Z]+(\ [A-Z]+)*$ ]] || return 1
+    # battery: a real percentage, not empty / not a float / not out of range
+    [[ "$BATT" =~ ^[0-9]{1,3}$ ]] && (( BATT <= 100 )) || return 1
+    return 0
 }
 
 #====================== END OF CONFIGURATION ======================
@@ -141,6 +163,19 @@ while true; do
     STATUS="$RAW_STATUS"
     # Ignore OVER in this case, normal operation, avoid irrelevant log entries
     [[ "$STATUS" == "OL CHRG OVER" ]] && STATUS="OL CHRG"
+
+    # ---- Validity gate: never act on an incomplete or nonsensical read ----
+    if ! readups; then
+        OB_COUNT=0
+        BAD_COUNT=$((BAD_COUNT + 1))
+        if (( BAD_COUNT == 1 )) || (( BAD_COUNT % BAD_ALERT == 0 )); then
+            upsc "$UPS_NAME" 2>/dev/null >"$LOG"/last.status
+            info "Incomplete UPS data ($BAD_COUNT reads in a row): status='$STATUS' battery='$BATT' - monitoring degraded, NO action taken" <"$LOG"/last.status
+        fi
+        sleep $CHECK_DELAY
+        continue
+    fi
+    BAD_COUNT=0
     # log any status changes, record values of over- and under- voltages 
     if [[ "$STATUS" != "$PREV_RAW_STATUS" ]]; then
         # Trim / boost are no actual problems, but log them just for info
@@ -159,7 +194,16 @@ while true; do
     fi
     # Check if we are On Battery (OB)
     if [[ "$STATUS" == OB* ]]; then
-        BATT=$(upsc "$UPS_NAME" battery.charge 2>/dev/null)
+        # One OB read is not enough: require OB_CONFIRM consecutive *valid*
+        # reads before anything destructive. BATT comes from readups() and is
+        # deliberately NOT re-read here - an empty re-read is what tripped
+        # every threshold at once and shut the farm down on 2026-11-27.
+        OB_COUNT=$((OB_COUNT + 1))
+        if (( OB_COUNT < OB_CONFIRM )); then
+            (( OB_COUNT == 1 )) && log "On Battery: confirming over $OB_CONFIRM valid reads (1/$OB_CONFIRM)"
+            sleep $CHECK_DELAY
+            continue
+        fi
         if [[ -z "$DOIT" ]]; then
             POWER_LOST=true
             info "Power lost, battery $BATT%" <<<"Power Lost! Status: $STATUS, Battery: $BATT%"
@@ -192,14 +236,20 @@ while true; do
             sync
             # Kill UPS power and shutdown this local host
             # Note that the UPS will wait 30s before actually shutting down
-            $DOIT && upscmd -u admin -p "$UPS_ADMIN_PASS" "$UPS_NAME" shutdown.return
+            # Last corroboration before cutting UPS output: re-read and still
+            # require a valid On Battery reading.
+            if readups && [[ "$STATUS" == OB* ]]; then
+                $DOIT && upscmd -u admin -p "$UPS_ADMIN_PASS" "$UPS_NAME" shutdown.return
+            else
+                log "No valid OB read on re-check - NOT putting the UPS in standby"
+            fi
             sync
             $DOIT && shutdown -h now
         fi
     elif [[ "$STATUS" == OL* ]]; then
+        OB_COUNT=0
         # Back on Line Power (OL)
         if $POWER_LOST; then
-            BATT=$(upsc "$UPS_NAME" battery.charge 2>/dev/null)
             if $XTRA_DONE; then
                 TODO="Please restart ${SERVERS_FIRST[*]} ${SERVERS_XTRA[*]}"
             elif $FIRST_DONE; then
@@ -223,8 +273,9 @@ while true; do
             log "$STATUS at $OVERLOAD"
         fi
     elif [[ "$STATUS" == WAIT* ]]; then # busy self-test, ignore
-        :
+        OB_COUNT=0
     else
+        OB_COUNT=0
         if [[ "$STATUS" != "$PREV_STATUS" ]]; then
             upsc "$UPS_NAME" 2>/dev/null >$LOG/last.status
             info "Unknown status: $STATUS" <$LOG/last.status
